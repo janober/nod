@@ -833,7 +833,13 @@ export function createPiAgent(options: {
               Math.min(budget.toolOutput.maxTokens, room) / toolCallCount)
         )
           return result;
-        const saved = await output.save(result.content, previewCharacters, signal);
+        const saved = await output.save(
+          result.content,
+          previewCharacters,
+          signal,
+          'outputs',
+          name === 'bash',
+        );
         return {
           ...result,
           content: [
@@ -1196,10 +1202,7 @@ export function createPiAgent(options: {
                     };
                   }
                 }
-              } catch {
-                compactModel = selected;
-                compactStream = session.agent.streamFunction;
-              }
+              } catch {}
               const ledgerMessages = [
                 ...convertToLlm(preparation.messagesToSummarize),
                 ...convertToLlm(preparation.turnPrefixMessages),
@@ -1228,7 +1231,6 @@ export function createPiAgent(options: {
                 } catch (lightError) {
                   if (compactModel === selected || signal.aborted) throw lightError;
                   compactModel = selected;
-                  compactStream = session.agent.streamFunction;
                   result = await runCompact(selected, session.agent.streamFunction);
                 }
                 return {

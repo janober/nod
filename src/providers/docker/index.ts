@@ -131,8 +131,6 @@ finally:
  for fd in reversed(fds): os.close(fd)
 `;
 
-const daemonUnavailable =
-  /cannot connect to the docker daemon|failed to connect to the docker api|is the docker daemon running|error during connect|runtime unavailable\b|(?:write|unexpected) eof|\b(?:EPIPE|ECONNRESET)\b|connection (?:refused|reset by peer)|container .* is not running|no such container|container .* is restarting/i;
 const daemonRecoveryTimeoutMs = 15_000;
 const daemonRecoveryIntervalMs = 250;
 
@@ -175,7 +173,7 @@ export function createDockerWorkspace(options: {
                 signal?.aborted ||
                 remaining <= 0 ||
                 !(cause instanceof WorkspaceCommandError) ||
-                (cause.uncertain && !daemonUnavailable.test(cause.message))
+                (cause.uncertain && !cause.daemonUnavailable)
               )
                 throw cause;
               const wait = Math.min(waitMs, deadline - Date.now());
@@ -232,7 +230,6 @@ type CommandInput = {
   timeoutMs?: number;
   maxBytes?: number;
   onData?(chunk: Buffer): void;
-  session?: boolean;
   bot?: BotAccount;
 };
 type CommandResult = { stdout: Buffer; stderr: Buffer; exitCode: number };
@@ -531,7 +528,7 @@ export function createCommandWorkspace(options: {
         path,
         instructions: options.instructions,
         available,
-        async exec(script, { input: stdin, signal, timeoutMs = 600_000, onData, notices } = {}) {
+        async exec(script, { input: stdin, signal, timeoutMs = 600_000, onData } = {}) {
           if (bot) await prepare();
           const result = await command(
             id,
@@ -548,7 +545,6 @@ export function createCommandWorkspace(options: {
               signal: signal ? AbortSignal.any([signal, input.signal]) : input.signal,
               timeoutMs: Math.max(1000, timeoutMs),
               onData: onData ?? (() => {}),
-              session: notices,
               ...(bot ? { bot } : {}),
             },
           );

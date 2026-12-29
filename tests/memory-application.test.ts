@@ -221,7 +221,6 @@ test(
           },
         },
         speech: {
-          id: 'fixture',
           configured: false,
           synthesize: async () => ({
             bytes: Buffer.alloc(0),
@@ -229,7 +228,7 @@ test(
             fileName: 'unused.mp3',
           }),
         },
-        keyStore: { id: 'fixture', configured: true, getKey: async () => Buffer.alloc(32, 7) },
+        keyStore: { configured: true, getKey: async () => Buffer.alloc(32, 7) },
         model,
       },
       { channels: false },
@@ -4657,6 +4656,7 @@ test('memory v2 action-ledger takes outcomes from status and Nod’s own notices
       'pending',
     ],
     ['browser_run', {}, { steps: ['open'], result: 'done' }, false, 'unknown'],
+    ['send_message', {}, { delivered: false, quiet: true }, false, 'skipped'],
     [
       'bash',
       {},

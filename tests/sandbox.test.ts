@@ -45,6 +45,7 @@ import {
   workspaceFile,
 } from '../src/providers/docker/index.ts';
 import { runProcess, serviceEnvironment } from '../src/providers/process.ts';
+import { withFailureLog } from '../src/ports/failure-log.ts';
 import { prepareLocalDirectories } from '../scripts/local-database.ts';
 import { createSandbox } from '../src/providers/pi/sandbox.ts';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -269,8 +270,6 @@ test('local startup protects data through its private root and preserves workspa
   }
 });
 
-// Workspace containment, host isolation and subprocess environment.
-
 test('public web validation rejects local, private, rebinding and credential URLs', async () => {
   for (const address of [
     '127.0.0.1',
@@ -364,8 +363,6 @@ test('runtime subprocesses do not inherit provider keys and stop at bounds', asy
     else process.env.OPENAI_API_KEY = previous;
   }
 });
-
-// Supervised workspace commands: cancellation, bounds, uncertain fencing and file containment.
 
 async function execute(session: WorkspaceSession, command: string) {
   const chunks: Buffer[] = [];
@@ -933,7 +930,8 @@ test('workspace command failures before the supervisor starts never write the re
   const notReady = run([JSON.stringify({ type: 'exit', code: 0, reason: null })]);
   await assert.rejects(notReady.result, {
     uncertain: false,
-    message: 'The workspace command did not run: its supervisor sent an invalid response.',
+    message:
+      'The workspace command did not run: its supervisor sent an invalid response ({"type":"exit","code":0,"reason":null}).',
   });
   assert.equal(notReady.written(), '');
 
@@ -948,6 +946,216 @@ test('workspace command failures before the supervisor starts never write the re
       'The workspace command did not stop safely: its supervisor rejected the command request (invalid_request).',
   });
   assert.notEqual(afterOutput.written(), '');
+});
+
+test('a command Docker refuses before it starts names the reason, and the next command runs once Docker accepts it', async () => {
+  const bot = { id: randomUUID(), uid: 100_007 };
+  const botUser = `${bot.uid}:1003`;
+  const oci =
+    'OCI runtime exec failed: exec failed: unable to start container process: chdir to cwd ("/workspace/fixture") set in config.json failed: permission denied: unknown';
+  let refuse: (user: string) => string | undefined = () => `${oci}\n`;
+  const users: string[] = [];
+  const launch: WorkspaceCommandLauncher = (_command, args, options) => {
+    const user = args[args.indexOf('--user') + 1]!;
+    users.push(user);
+    const refusal = refuse(user);
+    return spawn(
+      '/bin/sh',
+      refusal === undefined
+        ? [
+            '-c',
+            'echo \'{"type":"ready"}\'; read -r request; echo \'{"type":"exit","code":0,"reason":null}\'',
+          ]
+        : ['-c', 'printf "%s" "$1"; exit 126', 'docker', refusal],
+      { ...options, stdio: 'pipe' },
+    );
+  };
+  const logged: Array<{ event: string; error: unknown; context?: Record<string, unknown> }> = [];
+  const logging = <T>(run: () => T) =>
+    withFailureLog((event, error, context) => logged.push({ event, error, context }), run);
+  const workspace = createDockerWorkspace({
+    container: 'nod-workspace-fixture',
+    workspaceRoot: '/synthetic',
+    spawn: launch,
+  });
+  const open = (account?: typeof bot) =>
+    workspace.open({
+      threadId: 'fixture',
+      workspacePath: '/synthetic/fixture',
+      signal: new AbortController().signal,
+      ...(account ? { bot: account } : {}),
+    });
+  const main = open();
+  const helper = open(bot);
+  const refused = (text: string) =>
+    `The workspace command did not run: its supervisor sent an invalid response (${text}).`;
+  try {
+    await assert.rejects(
+      logging(() => main.exec('echo main')),
+      { uncertain: false, message: refused(oci) },
+    );
+    refuse = (user) => (user === botUser ? `${oci}\n` : undefined);
+    await assert.rejects(
+      logging(() => helper.exec('echo helper')),
+      { uncertain: false, message: refused(oci) },
+    );
+    assert.deepEqual(users, ['node', 'node', botUser]);
+    assert.deepEqual(
+      logged.map(({ event, error, context }) => [event, (error as Error).message, context]),
+      [
+        [
+          'workspace_command_not_run',
+          'its supervisor sent an invalid response',
+          { reason: 'chdir' },
+        ],
+        [
+          'workspace_command_not_run',
+          'its supervisor sent an invalid response',
+          { reason: 'chdir' },
+        ],
+      ],
+    );
+    assert.doesNotMatch(JSON.stringify(logged), /fixture|config\.json/);
+
+    refuse = (user) =>
+      user === botUser
+        ? 'OCI runtime exec failed: exec failed: token=synthetic-secret-value-0123 refused\n'
+        : undefined;
+    const secret = await helper.exec('echo secret').then(
+      () => assert.fail('The bot command should not run.'),
+      (error: Error) => error,
+    );
+    assert.equal(
+      secret.message,
+      refused('OCI runtime exec failed: exec failed: token=[redacted] refused'),
+    );
+
+    refuse = (user) => (user === botUser ? oci : undefined);
+    await assert.rejects(helper.exec('echo unterminated'), {
+      uncertain: false,
+      message: `The workspace command did not run: its command stream closed before the supervisor started (exit code 126: ${oci}).`,
+    });
+
+    for (const ending of ['', '\n']) {
+      refuse = (user) =>
+        user === botUser ? `OCI runtime exec failed: ${'x'.repeat(40_000)}${ending}` : undefined;
+      const overlong = await helper.exec('echo overlong').then(
+        () => assert.fail('The bot command should not run.'),
+        (error: Error) => error,
+      );
+      assert.match(
+        overlong.message,
+        /^The workspace command did not run: its supervisor sent an invalid response \(OCI runtime exec failed: x+…\)\.$/,
+      );
+      assert.ok(overlong.message.length < 450);
+    }
+
+    refuse = () => undefined;
+    assert.equal((await helper.exec('echo again')).exitCode, 0);
+    assert.equal((await main.exec('echo again')).exitCode, 0);
+    const launched = users.length;
+    refuse = (user) => (user === botUser ? `${oci}\n` : undefined);
+    await assert.rejects(helper.exec('echo after setup'), {
+      uncertain: false,
+      message: refused(oci),
+    });
+    assert.deepEqual(users.slice(launched), [botUser]);
+    refuse = () => undefined;
+    assert.equal((await helper.exec('echo recovered')).exitCode, 0);
+    assert.equal(main.available?.(), true);
+  } finally {
+    await workspace.dispose();
+  }
+
+  const emit = (stdout: string[], stderr = '', code = 126) =>
+    runWorkspaceCommand({
+      container: 'nod-workspace-fixture',
+      threadId: 'fixture',
+      bot,
+      args: ['true'],
+      transportGraceMs: 0,
+      spawn: () => {
+        const child = new EventEmitter() as ReturnType<WorkspaceCommandLauncher>;
+        child.stdin = new PassThrough() as never;
+        child.stdout = new PassThrough() as never;
+        child.stderr = new PassThrough() as never;
+        child.kill = () => true;
+        const next = (index: number) =>
+          setImmediate(() => {
+            if (index < stdout.length) {
+              child.stdout!.emit('data', stdout[index]);
+              return next(index + 1);
+            }
+            if (stderr) child.stderr!.emit('data', stderr);
+            setImmediate(() => child.emit('close', code));
+          });
+        next(0);
+        return child;
+      },
+    });
+  await assert.rejects(emit(['OCI runtime exec fa', 'iled: unable to start container process\n']), {
+    uncertain: false,
+    message: refused('OCI runtime exec failed: unable to start container process'),
+  });
+
+  const overlong = await emit([`OCI runtime exec failed: ${'x'.repeat(40_000)}\n`]).then(
+    () => assert.fail('The command should not run.'),
+    (error: Error) => error,
+  );
+  assert.equal(
+    overlong.message,
+    refused(`OCI runtime exec failed: ${'x'.repeat(299 - 'OCI runtime exec failed: '.length)}…`),
+  );
+
+  const reason = 'OSError: [Errno 28] No space left on device';
+  const traceback = `Traceback (most recent call last):\n${'  File "<string>", line 40, in output\n'.repeat(80)}${reason}\n`;
+  for (const [stdout, message] of [
+    [[], 'did not run: its command stream closed before the supervisor started'],
+    [
+      ['{"type":"ready"}\n'],
+      'did not stop safely: its command stream closed before the command confirmed it finished',
+    ],
+  ] as const) {
+    const failed = await emit([...stdout], traceback, 1).then(
+      () => assert.fail('The command should not finish.'),
+      (error: Error) => error,
+    );
+    assert.equal(
+      failed.message,
+      `The workspace command ${message} (exit code 1: …${traceback.replace(/\s+/g, ' ').trim().slice(-299)}).`,
+    );
+  }
+
+  await assert.rejects(emit([], 'OSError: token=synthetic-secret-value-0123 refused\n', 1), {
+    message:
+      'The workspace command did not run: its command stream closed before the supervisor started (exit code 1: OSError: token=[redacted] refused).',
+  });
+
+  logged.length = 0;
+  await assert.rejects(
+    logging(() => emit(['OCI runtime exec failed: first\n', 'second line\n'])),
+    { message: refused('OCI runtime exec failed: first') },
+  );
+  for (let turn = 0; turn < 5; turn++) await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(logged.length, 1);
+
+  const output = Buffer.from('synthetic command output '.repeat(40)).toString('base64');
+  const midFrame = `{"type":"stdout","data":"${output}`;
+  for (const [stdout, message] of [
+    [
+      ['{"type":"ready"}\n', midFrame],
+      'its command stream closed before the command confirmed it finished (exit code 137)',
+    ],
+    [
+      ['{"type":"ready"}\n', `${midFrame}${'A'.repeat(40_000)}`],
+      'its supervisor sent an invalid response',
+    ],
+  ] as const) {
+    await assert.rejects(emit([...stdout], '', 137), {
+      uncertain: true,
+      message: `The workspace command did not stop safely: ${message}.`,
+    });
+  }
 });
 
 test('workspace command supervisor handles large requests and early cancellation cleanly', async () => {
@@ -1356,6 +1564,81 @@ if (process.env.NOD_TEST_WORKSPACE_IMAGE)
           }
         }
       }
+    },
+  );
+
+if (process.env.NOD_TEST_WORKSPACE_IMAGE)
+  test(
+    "a bot gets its own account entry, so LibreOffice converts files, and still cannot write account files or another bot's home",
+    { timeout: 300_000 },
+    async (t) => {
+      const container = `nod-workspace-account-${randomUUID().slice(0, 8)}`;
+      const docker = async (...args: string[]) =>
+        (await promisify(execFile)('docker', args, { timeout: 30_000 })).stdout.trim();
+      t.after(() => docker('rm', '-f', container).catch(() => {}));
+      await docker(
+        'run',
+        '-d',
+        '--init',
+        '--network',
+        'none',
+        '--cap-drop',
+        'ALL',
+        '--security-opt',
+        'no-new-privileges:true',
+        '--name',
+        container,
+        '--entrypoint',
+        '/usr/bin/sleep',
+        process.env.NOD_TEST_WORKSPACE_IMAGE!,
+        'infinity',
+      );
+      const threadId = randomUUID();
+      await docker('exec', '--user', 'node', container, 'mkdir', `/workspace/${threadId}`);
+      const workspace = createDockerWorkspace({
+        container,
+        workspaceRoot: '/tmp/synthetic-account-root',
+      });
+      t.after(() => workspace.dispose());
+      const run = async (bot: { id: string; uid: number }, script: string) => {
+        const chunks: Buffer[] = [];
+        const { exitCode } = await workspace
+          .open({
+            threadId,
+            workspacePath: `/tmp/synthetic-account-root/${threadId}`,
+            signal: new AbortController().signal,
+            bot,
+          })
+          .exec(script, { timeoutMs: 240_000, onData: (chunk) => chunks.push(chunk) });
+        const text = Buffer.concat(chunks).toString().trim();
+        assert.equal(exitCode, 0, text);
+        return text;
+      };
+      const bot = { id: randomUUID(), uid: 100_011 };
+      const other = { id: randomUUID(), uid: 100_012 };
+      const otherHome = `/workspace/${threadId}/bots/${other.id}/.home`;
+      assert.equal(await run(other, 'id -u'), String(other.uid));
+      assert.equal(
+        await run(
+          bot,
+          'whoami; id -gn; python3 -c "import getpass; print(getpass.getuser())"; node -e "console.log(require(\'os\').userInfo().username)"',
+        ),
+        [`bot-${bot.uid}`, 'nod-bot', `bot-${bot.uid}`, `bot-${bot.uid}`].join('\n'),
+      );
+      assert.equal(
+        await run(
+          bot,
+          'cd "$HOME/.." && printf "a,b\\n1,2\\n" > in.csv && { timeout 120 soffice --headless --convert-to xlsx in.csv && timeout 120 soffice --headless --convert-to csv --outdir back in.xlsx; } > soffice.log 2>&1 || { cat soffice.log; exit 1; }; cat back/in.csv',
+        ),
+        'a,b\n1,2',
+      );
+      assert.equal(
+        await run(
+          bot,
+          `[ -e ${otherHome}/.nod-passwd ] || echo missing; for f in /etc/passwd /etc/group ${otherHome}/.nod-passwd; do (echo x >> "$f") 2>/dev/null && echo "wrote $f"; done; touch ${otherHome}/planted 2>/dev/null && echo planted; cat ${otherHome}/.nod-passwd 2>/dev/null && echo read; echo done`,
+        ),
+        'done',
+      );
     },
   );
 
@@ -2676,9 +2959,7 @@ test('computer use refuses blocked apps, keeps browsers view-only and acts only 
       { role: 'textfield', name: 'Subject', value: 'Hi', ref_id: '@sdraft01:e2' },
       { role: 'textfield', ref_id: '@sdraft01:e3', states: ['secure', 'focused'], value: null },
       { role: 'securetextfield', name: 'PIN', ref_id: '@sdraft01:e4' },
-      { role: 'textarea', name: 'Notes', ref_id: '@sdraft01:e5' },
       { role: 'textfield', ref_id: '@sdraft01:e6', value: '' },
-      { role: 'textfield', ref_id: '@sdraft01:e7', value: '' },
     ],
   };
   const menuBar = {
@@ -2991,7 +3272,7 @@ test('computer use refuses blocked apps, keeps browsers view-only and acts only 
     /complete window/,
   );
   body.value = 'Current message';
-  const recipient = window.children[5]!;
+  const recipient = window.children[4]!;
   recipient.value = 'ana@example.test';
   const addressed = await computer.prepare(turn, 'COMPUTER_PRESS', { ref: '@sdraft01:e1' });
   assert.match(
@@ -3224,6 +3505,39 @@ test('turning computer use off cancels input waiting on a read, even if that rea
     );
   } finally {
     release();
+    await server.close();
+  }
+});
+
+test('one kept-out app that is no longer installed does not hide the names of the others', async () => {
+  const pool = {
+    query: async (sql: string, values: unknown[]) => {
+      assert.match(sql, /owner_id=\$1/);
+      assert.deepEqual(values, ['owner']);
+      return {
+        rows: [
+          { computer_use: true, computer_keep_out: ['com.example.Removed', 'com.example.Notes'] },
+        ],
+      };
+    },
+  } as unknown as Pool;
+  const computer = createComputerUse(pool, 'owner', {
+    platform: 'darwin',
+    desktop: {
+      request: async (request) => {
+        assert.equal(request.op, 'locate');
+        if (request.bundle === 'com.example.Removed') throw new Error('App not found');
+        return { bundle: request.bundle, name: 'Notes' };
+      },
+    },
+  });
+  const server = Fastify();
+  computer.registerRoutes(server);
+  try {
+    const response = await server.inject('/api/computer-use/kept-out-names');
+    assert.equal(response.statusCode, 200);
+    assert.deepEqual(response.json(), { names: { 'com.example.Notes': 'Notes' } });
+  } finally {
     await server.close();
   }
 });
@@ -3854,6 +4168,7 @@ test('docker workspace polls through transient daemon or container restarts with
       'unexpected EOF',
       'write EPIPE',
       'read: connection reset by peer',
+      `read: connection reset by peer\n${'synthetic trailing diagnostic '.repeat(14)}`,
     ].map((stop) => ({ initial: 'unexpected EOF', stop, withReady: true })),
     {
       initial:
